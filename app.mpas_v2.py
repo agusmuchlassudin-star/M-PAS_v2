@@ -425,40 +425,53 @@ def upload_photo(drive, uploaded, filename):
 # --------------------------- SIDEBAR ---------------------------
 handle_oauth_callback()
 
+# Menu Google Drive & muat-ulang Sheets disembunyikan saat semuanya normal.
+# Otomatis muncul lagi bila Drive belum terhubung; atau paksa tampil dengan
+# menambahkan  show_admin_menu = true  di Secrets.
+oc = oauth_cfg()
+drive_ok = bool(oc and current_refresh_token())
+show_admin = bool(cfg.get("show_admin_menu", False))
+
 with st.sidebar:
     st.markdown("## 🚆 M-PAS v2")
     st.caption(f"Pengguna: {user_label}")
-    st.divider()
-    st.markdown("**Google Drive (foto)**")
-    oc = oauth_cfg()
-    if not oc:
-        st.warning("Isi [google_oauth] di Secrets untuk mengaktifkan unggah foto.")
-    elif current_refresh_token():
-        st.success("Google Drive terhubung")
-        if st.button("Putuskan sementara", use_container_width=True):
-            token_store().pop("refresh_token", None)
-            st.rerun()
-    else:
-        st.warning("Google Drive belum terhubung.")
-        if st.button("Hubungkan Google Drive", use_container_width=True):
-            flow = make_flow(oc)
-            url, _ = flow.authorization_url(access_type="offline", prompt="consent",
-                                            include_granted_scopes="true", state=make_state(oc))
-            st.session_state["oauth_url"] = url
-        if st.session_state.get("oauth_url"):
-            st.link_button("Lanjut ke Google untuk memberi izin", st.session_state["oauth_url"],
-                           use_container_width=True)
+
+    if show_admin or not drive_ok:
+        st.divider()
+        st.markdown("**Google Drive (foto)**")
+        if not oc:
+            st.warning("Isi [google_oauth] di Secrets untuk mengaktifkan unggah foto.")
+        elif drive_ok:
+            st.success("Google Drive terhubung")
+            if st.button("Putuskan sementara", use_container_width=True):
+                token_store().pop("refresh_token", None)
+                st.rerun()
+        else:
+            st.warning("Google Drive belum terhubung.")
+            if st.button("Hubungkan Google Drive", use_container_width=True):
+                flow = make_flow(oc)
+                url, _ = flow.authorization_url(access_type="offline", prompt="consent",
+                                                include_granted_scopes="true", state=make_state(oc))
+                st.session_state["oauth_url"] = url
+            if st.session_state.get("oauth_url"):
+                st.link_button("Lanjut ke Google untuk memberi izin", st.session_state["oauth_url"],
+                               use_container_width=True)
+
     if st.session_state.get("new_refresh_token"):
         with st.expander("Simpan koneksi permanen"):
             st.caption("Salin token ini ke Secrets bagian [google_oauth] sebagai refresh_token "
                        "agar tidak perlu menghubungkan ulang setelah aplikasi restart.")
             st.code(st.session_state["new_refresh_token"])
+
+    if show_admin:
+        st.divider()
+        if st.button("Muat ulang koneksi Sheets", use_container_width=True):
+            get_month_ws.clear()
+            get_log_ws.clear()
+            get_spreadsheet.clear()
+            st.rerun()
+
     st.divider()
-    if st.button("Muat ulang koneksi Sheets", use_container_width=True):
-        get_month_ws.clear()
-        get_log_ws.clear()
-        get_spreadsheet.clear()
-        st.rerun()
     if st.button("Keluar", use_container_width=True):
         st.session_state["authenticated"] = False
         st.rerun()
