@@ -104,7 +104,7 @@ if MPAS_LOGO_BASE64:
     except Exception:
         _icon = "🛠️"
 
-st.set_page_config(page_title="M-PAS | Input Perawatan", page_icon=_icon,
+st.set_page_config(page_title="M-PAS.v2 | Input Perawatan", page_icon=_icon,
                    layout="wide", initial_sidebar_state="collapsed")
 
 st.markdown("""
