@@ -140,7 +140,7 @@ label, .stMarkdown, p, h1, h2, h3, h4 { color:#edf4fb; }
 
 def hero(subtitle):
     st.markdown(
-        f"<div class='hero'>{_logo_img()}<div><h1>M-PAS | INPUT PERAWATAN</h1><p>{subtitle}</p></div></div>",
+        f"<div class='hero'>{_logo_img()}<div><h1>M-PAS.v2 | INPUT PERAWATAN dan PERBAIKAN </h1><p>{subtitle}</p></div></div>",
         unsafe_allow_html=True,
     )
 
