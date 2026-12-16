@@ -18,7 +18,7 @@ Pembaruan tampilan:
 - P24/P48 terakhir diisi manual (DD-MM-YYYY); tanggal perawatan juga tampil DD-MM-YYYY.
 - Login bertahan walau halaman termuat ulang (token login di alamat halaman, berlaku 12 jam).
 - Layar tidak meredup/hitam saat mengisi: form memakai st.fragment & efek redup dimatikan.
-- Pilih nomor sarana -> pengukuran & nomor bogie terisi otomatis dari data bulan sebelumnya (tinggal edit yang berubah).
+- Pilih nomor sarana -> P24/P48 terakhir, pengukuran & nomor bogie terisi otomatis dari data bulan sebelumnya (tinggal edit yang berubah).
 - Nomor sarana dipilih dari tab 'Master Sarana' (nomor tidak terdaftar tidak bisa diinput).
 - Setelah simpan BERHASIL, seluruh isian (termasuk foto) otomatis dikosongkan.
 - Isian tidak hilang bila sinyal putus / gagal simpan: disimpan sebagai draf di server
@@ -649,6 +649,19 @@ def prefill_map(rec):
     return out
 
 
+def _fmt_p24(v):
+    """Tanggal P24/P48 dari sheet (umumnya YYYY-MM-DD) -> teks DD-MM-YYYY untuk kolom isian."""
+    t = clean_text(v)
+    if not t:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(t, fmt).strftime("%d-%m-%Y")
+        except ValueError:
+            pass
+    return ""
+
+
 def find_previous_record(nomor, tanggal):
     """Cari data terakhir nomor sarana ini pada bulan-bulan sebelum tanggal pemeriksaan.
     Return (isian, nama_tab, tanggal_data) atau None."""
@@ -665,17 +678,24 @@ def find_previous_record(nomor, tanggal):
             continue
         i_no = head.index("nomor sarana")
         i_tgl = head.index("tanggal perawatan") if "tanggal perawatan" in head else None
-        cands = []
+        cands, p24c = [], []
         for r in rows[1:]:
             if i_no < len(r) and _norm_no(r[i_no]) == want:
                 rec = {head[i]: r[i] for i in range(min(len(head), len(r)))}
+                tgl = clean_text(rec.get("tanggal perawatan", "")) if i_tgl is not None else ""
+                p24 = _fmt_p24(rec.get("p24/p48 terakhir", ""))
+                if p24:
+                    p24c.append((tgl, p24))
                 fills = prefill_map(rec)
                 if fills:   # lewati baris tanpa pengukuran (mis. Perbaikan)
-                    tgl = clean_text(rec.get("tanggal perawatan", "")) if i_tgl is not None else ""
                     cands.append((tgl, fills))
-        if cands:
+        if cands or p24c:
             cands.sort(key=lambda x: x[0])
-            tgl, fills = cands[-1]
+            p24c.sort()
+            tgl, fills = cands[-1] if cands else (p24c[-1][0], {})
+            fills = dict(fills)
+            if p24c:
+                fills["f_p24"] = p24c[-1][1]   # P24/P48 terakhir paling baru
             return fills, title, tgl
     return None
 
@@ -1014,19 +1034,22 @@ def form_body():
     # (tidak hilang saat sinyal putus) dan tidak dikosongkan bila penyimpanan gagal.
     st.session_state.setdefault("f_tanggal", date.today())
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2 = st.columns(2)
     with c1:
         jenis_lain = st.text_input("Jenis sarana lainnya", key="f_jenis_lain", placeholder="Isi jika memilih Lainnya")
         nomor = nomor_field(jenis_sarana)
     with c2:
-        p24_text = st.text_input("P24/P48 Terakhir (ketik manual)", key="f_p24",
-                                 placeholder="DD-MM-YYYY, contoh 15-03-2026")
-    with c3:
         tanggal = st.date_input("Tanggal pemeriksaan / perawatan", key="f_tanggal", format="DD-MM-YYYY")
-    lokasi = st.text_input("Depo / lokasi pemeriksaan", key="f_lokasi",
-                           placeholder="Contoh: Depo Gerbong Jakarta Gudang")
 
-    apply_prefill(nomor, tanggal)   # isi otomatis dari data bulan sebelumnya
+    apply_prefill(nomor, tanggal)   # isi otomatis dari data bulan sebelumnya (harus sebelum kolom P24/P48)
+
+    c3, c4 = st.columns(2)
+    with c3:
+        p24_text = st.text_input("P24/P48 Terakhir (otomatis dari bulan lalu, boleh diubah)", key="f_p24",
+                                 placeholder="DD-MM-YYYY, contoh 15-03-2026")
+    with c4:
+        lokasi = st.text_input("Depo / lokasi pemeriksaan", key="f_lokasi",
+                               placeholder="Contoh: Depo Gerbong Jakarta Gudang")
     prefill_banner(nomor)
 
     measures = {}  # nama kolom spreadsheet -> nilai
