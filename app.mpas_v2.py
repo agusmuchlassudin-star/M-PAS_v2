@@ -18,7 +18,7 @@ Pembaruan tampilan:
 - P24/P48 terakhir diisi manual (DD-MM-YYYY); tanggal perawatan juga tampil DD-MM-YYYY.
 - Login bertahan walau halaman termuat ulang (token login di alamat halaman, berlaku 12 jam).
 - Layar tidak meredup/hitam saat mengisi: form memakai st.fragment & efek redup dimatikan.
-- Pilih nomor sarana -> P24/P48 terakhir, pengukuran & nomor bogie terisi otomatis dari data bulan sebelumnya (tinggal edit yang berubah).
+- Pilih nomor sarana / ganti bulan tanggal -> P24/P48 terakhir, pengukuran & nomor bogie terisi otomatis dari data bulan sebelumnya (tinggal edit yang berubah).
 - Nomor sarana dipilih dari tab 'Master Sarana' (nomor tidak terdaftar tidak bisa diinput).
 - Setelah simpan BERHASIL, seluruh isian (termasuk foto) otomatis dikosongkan.
 - Isian tidak hilang bila sinyal putus / gagal simpan: disimpan sebagai draf di server
@@ -225,7 +225,7 @@ def bogie_header(bn):
 # kosong. Uploader foto dikosongkan dengan mengganti versi key-nya (up_ver).
 if st.session_state.pop("_reset_form", False):
     st.session_state["up_ver"] = st.session_state.get("up_ver", 0) + 1
-    for _k in ("_prefill_for", "_prefilled", "_prefill_info"):
+    for _k in ("_prefill_for", "_prefill_month", "_prefilled", "_prefill_info"):
         st.session_state.pop(_k, None)
     for _k in [k for k in list(st.session_state.keys()) if str(k).startswith("f_")]:
         if str(_k).startswith("f_up_"):
@@ -365,6 +365,9 @@ def restore_draft_once():
     for k, v in d["values"].items():
         st.session_state[k] = v
     st.session_state["_prefill_for"] = clean_text(d["values"].get("f_nomor"))
+    _tg = d["values"].get("f_tanggal")
+    _tg = _tg if isinstance(_tg, date) else date.today()
+    st.session_state["_prefill_month"] = (_tg.year, _tg.month)
     st.session_state["draft_notice"] = (
         f"Isian yang belum tersimpan (terakhir {d['waktu']} WIB) sudah dipulihkan. "
         "Periksa kembali, unggah ulang foto bila ada, lalu tekan SIMPAN.")
@@ -662,6 +665,17 @@ def _fmt_p24(v):
     return ""
 
 
+def prefill_keys():
+    """Semua kolom isian yang diisi otomatis dari data bulan sebelumnya."""
+    keys = ["f_p24", "f_center_plate", "f_boffer"]
+    for b in (1, 2):
+        keys += [f"f_bogie_{b}", f"f_knuckle_{b}"]
+        for r in range(1, 5):
+            keys += [f"f_d_{b}_{r}", f"f_f_{b}_{r}", f"f_j_{b}_{r}", f"f_tf_{b}_{r}", f"f_ax_{b}_{r}"]
+        keys += [f"f_sp_{b}_A", f"f_sp_{b}_B", f"f_bb_{b}_A", f"f_bb_{b}_B"]
+    return keys
+
+
 def find_previous_record(nomor, tanggal):
     """Cari data terakhir nomor sarana ini pada bulan-bulan sebelum tanggal pemeriksaan.
     Return (isian, nama_tab, tanggal_data) atau None."""
@@ -701,16 +715,21 @@ def find_previous_record(nomor, tanggal):
 
 
 def apply_prefill(nomor, tanggal):
-    """Dipanggil SEBELUM kolom pengukuran dibuat. Saat nomor sarana berganti, isi kolom
-    dengan data bulan sebelumnya (hanya kolom yang masih kosong)."""
+    """Dipanggil SEBELUM kolom pengukuran dibuat. Saat nomor sarana ATAU bulan pada tanggal
+    pemeriksaan berganti, semua kolom pengukuran diganti dengan data bulan sebelumnya."""
     cur = clean_text(nomor)
-    if st.session_state.get("_prefill_for") == cur:
+    mkey = (tanggal.year, tanggal.month)    # ganti BULAN pada tanggal = acuan bulan sebelumnya berubah
+    if st.session_state.get("_prefill_for") == cur and st.session_state.get("_prefill_month") == mkey:
         return
+    same_empty = (st.session_state.get("_prefill_for") == cur and not cur)
     st.session_state["_prefill_for"] = cur
-    # bersihkan isian otomatis milik nomor sebelumnya yang belum diubah petugas
-    for k, v in (st.session_state.get("_prefilled") or {}).items():
-        if clean_text(st.session_state.get(k)) == clean_text(v):
-            st.session_state[k] = ""
+    st.session_state["_prefill_month"] = mkey
+    if same_empty:      # belum ada nomor sarana: jangan hapus isian yang sudah diketik petugas
+        return
+    # Nomor sarana berganti = kereta lain: SEMUA isian pengukuran milik nomor sebelumnya
+    # (termasuk yang sempat diedit) dikosongkan, lalu diganti data nomor yang baru.
+    for k in prefill_keys():
+        st.session_state[k] = ""
     st.session_state["_prefilled"] = {}
     st.session_state.pop("_prefill_info", None)
     if not cur:
@@ -728,9 +747,8 @@ def apply_prefill(nomor, tanggal):
     fills, title, tgl = found
     done = {}
     for k, v in fills.items():
-        if not clean_text(st.session_state.get(k)):
-            st.session_state[k] = v
-            done[k] = v
+        st.session_state[k] = v
+        done[k] = v
     st.session_state["_prefilled"] = done
     st.session_state["_prefill_info"] = {"nomor": cur, "title": title, "tgl": tgl, "n": len(done)}
 
@@ -754,7 +772,8 @@ def prefill_banner(nomor):
             except ValueError:
                 tgl = f" (tanggal {info['tgl']})"
         st.info(f"📋 {info['n']} isian terisi otomatis dari data **{info['title']}**{tgl}. "
-                "Ubah hanya bagian yang hasil pengukuran hari ini berbeda; yang sama biarkan saja.")
+                "Ubah hanya bagian yang hasil pengukuran hari ini berbeda; yang sama biarkan saja. "
+                "Bila nomor sarana atau bulan tanggal diganti, seluruh isian ini ikut berganti.")
         if st.session_state.get("_prefilled") and st.button("🧹 Kosongkan isian otomatis",
                                                             key="btn_clear_prefill"):
             for k, v in st.session_state["_prefilled"].items():
