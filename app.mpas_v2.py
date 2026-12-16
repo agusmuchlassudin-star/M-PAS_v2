@@ -594,7 +594,8 @@ def log_activity(record_id, nomor, note):
 
 
 # --------------------------- DATA BULAN SEBELUMNYA (ISI OTOMATIS) ---------------------------
-PREFILL_MONTHS_BACK = 6   # cari paling jauh 6 bulan ke belakang
+# Acuan = bulan dari 'Tanggal pemeriksaan / perawatan' yang dipilih di form.
+PREFILL_MONTHS_BACK = 1   # hanya 1 bulan sebelumnya (mis. tanggal Januari -> data tab Desember)
 
 
 @st.cache_resource(ttl=600, show_spinner=False)
@@ -701,7 +702,8 @@ def apply_prefill(nomor, tanggal):
         st.session_state["_prefill_info"] = {"nomor": cur, "error": str(exc)[:150]}
         return
     if not found:
-        st.session_state["_prefill_info"] = {"nomor": cur, "none": True}
+        st.session_state["_prefill_info"] = {"nomor": cur, "none": True,
+                                             "bulan": ", ".join(_months_before(tanggal, PREFILL_MONTHS_BACK))}
         return
     fills, title, tgl = found
     done = {}
@@ -721,8 +723,9 @@ def prefill_banner(nomor):
         st.warning("Data bulan sebelumnya belum bisa dimuat, silakan isi manual. "
                    f"({info['error']})")
     elif info.get("none"):
-        st.caption(f"Belum ada data pengukuran {info['nomor']} pada {PREFILL_MONTHS_BACK} bulan "
-                   "sebelumnya, silakan isi manual.")
+        bulan = f" ({info['bulan']})" if info.get("bulan") else ""
+        st.caption(f"Belum ada data pengukuran {info['nomor']} pada bulan sebelumnya{bulan}, "
+                   "silakan isi manual.")
     else:
         tgl = ""
         if info.get("tgl"):
