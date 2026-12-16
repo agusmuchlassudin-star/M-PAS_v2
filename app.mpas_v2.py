@@ -15,9 +15,10 @@ Pembaruan tampilan:
 - Judul BOGIE 1 / BOGIE 2 berwarna merah + garis pemisah.
 - Notifikasi "DATA SUDAH TERSIMPAN" / "DATA GAGAL TERSIMPAN".
 - Konfirmasi "Yakin anda mau keluar?" (tombol Keluar & tombol kembali/tutup browser).
-- P24/P48 terakhir diisi manual (DD/MM/YYYY).
+- P24/P48 terakhir diisi manual (DD-MM-YYYY); tanggal perawatan juga tampil DD-MM-YYYY.
 - Login bertahan walau halaman termuat ulang (token login di alamat halaman, berlaku 12 jam).
 - Layar tidak meredup/hitam saat mengisi: form memakai st.fragment & efek redup dimatikan.
+- Pilih nomor sarana -> pengukuran & nomor bogie terisi otomatis dari data bulan sebelumnya (tinggal edit yang berubah).
 - Nomor sarana dipilih dari tab 'Master Sarana' (nomor tidak terdaftar tidak bisa diinput).
 - Setelah simpan BERHASIL, seluruh isian (termasuk foto) otomatis dikosongkan.
 - Isian tidak hilang bila sinyal putus / gagal simpan: disimpan sebagai draf di server
@@ -130,16 +131,16 @@ def clean_text(value):
 
 
 def parse_tanggal_manual(text):
-    """Ubah teks tanggal ketikan manual (DD/MM/YYYY) menjadi date. Kosong = boleh."""
+    """Ubah teks tanggal ketikan manual (DD-MM-YYYY) menjadi date. Kosong = boleh."""
     t = clean_text(text)
     if not t:
         return None, ""
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y"):
+    for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%y", "%d/%m/%y"):
         try:
             return datetime.strptime(t, fmt).date(), ""
         except ValueError:
             pass
-    return None, "Format tanggal P24/P48 terakhir salah. Gunakan DD/MM/YYYY, contoh 15/03/2026."
+    return None, "Format tanggal P24/P48 terakhir salah. Gunakan DD-MM-YYYY, contoh 15-03-2026."
 
 
 # --------------------------- HALAMAN & TEMA ---------------------------
@@ -224,6 +225,8 @@ def bogie_header(bn):
 # kosong. Uploader foto dikosongkan dengan mengganti versi key-nya (up_ver).
 if st.session_state.pop("_reset_form", False):
     st.session_state["up_ver"] = st.session_state.get("up_ver", 0) + 1
+    for _k in ("_prefill_for", "_prefilled", "_prefill_info"):
+        st.session_state.pop(_k, None)
     for _k in [k for k in list(st.session_state.keys()) if str(k).startswith("f_")]:
         if str(_k).startswith("f_up_"):
             del st.session_state[_k]
@@ -361,6 +364,7 @@ def restore_draft_once():
         return
     for k, v in d["values"].items():
         st.session_state[k] = v
+    st.session_state["_prefill_for"] = clean_text(d["values"].get("f_nomor"))
     st.session_state["draft_notice"] = (
         f"Isian yang belum tersimpan (terakhir {d['waktu']} WIB) sudah dipulihkan. "
         "Periksa kembali, unggah ulang foto bila ada, lalu tekan SIMPAN.")
@@ -587,6 +591,154 @@ def log_activity(record_id, nomor, note):
         )
     except Exception:
         pass  # log bersifat pelengkap; jangan gagalkan penyimpanan data
+
+
+# --------------------------- DATA BULAN SEBELUMNYA (ISI OTOMATIS) ---------------------------
+PREFILL_MONTHS_BACK = 6   # cari paling jauh 6 bulan ke belakang
+
+
+@st.cache_resource(ttl=600, show_spinner=False)
+def _sheet_titles():
+    return [w.title for w in get_spreadsheet().worksheets()]
+
+
+@st.cache_resource(ttl=300, show_spinner=False)
+def _sheet_values(title):
+    """Isi satu tab bulanan (di-cache 5 menit, dipakai bersama semua petugas)."""
+    return get_spreadsheet().worksheet(title).get_all_values()
+
+
+def _norm_no(v):
+    return re.sub(r"\s+", "", str(v or "")).upper()
+
+
+def _months_before(d, n):
+    y, m = d.year, d.month
+    for _ in range(n):
+        m -= 1
+        if m == 0:
+            m, y = 12, y - 1
+        yield f"{BULAN_ID[m - 1]} {y}"
+
+
+def prefill_map(rec):
+    """Ubah satu baris data (kunci = nama kolom huruf kecil) menjadi {key widget: nilai}.
+    Hanya data pengukuran & nomor bogie; hasil uji rem, temuan, foto, petugas TIDAK ikut."""
+    out = {}
+
+    def put(key, header):
+        v = clean_text(rec.get(header.casefold(), ""))
+        if v:
+            out[key] = v
+
+    for b in (1, 2):
+        put(f"f_bogie_{b}", f"Nomor bogie {b}")
+        put(f"f_knuckle_{b}", f"Keausan Knucle Bogie {b}")
+        for r in range(1, 5):
+            put(f"f_d_{b}_{r}", f"Diameter B{b} R{r}")
+            put(f"f_f_{b}_{r}", f"Flens B{b} R{r}")
+            put(f"f_j_{b}_{r}", f"Bidang Jalan B{b} R{r}")
+            put(f"f_tf_{b}_{r}", f"Tinggi frame B{b} R{r}")
+            put(f"f_ax_{b}_{r}", f"Axle Box B{b} R{r}")
+        for side in ("A", "B"):
+            put(f"f_sp_{b}_{side}", f"Spring plank B{b} {side}")
+            put(f"f_bb_{b}_{side}", f"Back to Back B{b} {side}")
+    put("f_center_plate", "Tebal Center Plate")
+    put("f_boffer", "Tinggi Boffer")
+    return out
+
+
+def find_previous_record(nomor, tanggal):
+    """Cari data terakhir nomor sarana ini pada bulan-bulan sebelum tanggal pemeriksaan.
+    Return (isian, nama_tab, tanggal_data) atau None."""
+    want = _norm_no(nomor)
+    titles = set(_sheet_titles())
+    for title in _months_before(tanggal, PREFILL_MONTHS_BACK):
+        if title not in titles:
+            continue
+        rows = _sheet_values(title)
+        if len(rows) < 2:
+            continue
+        head = [clean_text(h).casefold() for h in rows[0]]
+        if "nomor sarana" not in head:
+            continue
+        i_no = head.index("nomor sarana")
+        i_tgl = head.index("tanggal perawatan") if "tanggal perawatan" in head else None
+        cands = []
+        for r in rows[1:]:
+            if i_no < len(r) and _norm_no(r[i_no]) == want:
+                rec = {head[i]: r[i] for i in range(min(len(head), len(r)))}
+                fills = prefill_map(rec)
+                if fills:   # lewati baris tanpa pengukuran (mis. Perbaikan)
+                    tgl = clean_text(rec.get("tanggal perawatan", "")) if i_tgl is not None else ""
+                    cands.append((tgl, fills))
+        if cands:
+            cands.sort(key=lambda x: x[0])
+            tgl, fills = cands[-1]
+            return fills, title, tgl
+    return None
+
+
+def apply_prefill(nomor, tanggal):
+    """Dipanggil SEBELUM kolom pengukuran dibuat. Saat nomor sarana berganti, isi kolom
+    dengan data bulan sebelumnya (hanya kolom yang masih kosong)."""
+    cur = clean_text(nomor)
+    if st.session_state.get("_prefill_for") == cur:
+        return
+    st.session_state["_prefill_for"] = cur
+    # bersihkan isian otomatis milik nomor sebelumnya yang belum diubah petugas
+    for k, v in (st.session_state.get("_prefilled") or {}).items():
+        if clean_text(st.session_state.get(k)) == clean_text(v):
+            st.session_state[k] = ""
+    st.session_state["_prefilled"] = {}
+    st.session_state.pop("_prefill_info", None)
+    if not cur:
+        return
+    try:
+        with st.spinner("Mengambil data bulan sebelumnya..."):
+            found = find_previous_record(cur, tanggal)
+    except Exception as exc:
+        st.session_state["_prefill_info"] = {"nomor": cur, "error": str(exc)[:150]}
+        return
+    if not found:
+        st.session_state["_prefill_info"] = {"nomor": cur, "none": True}
+        return
+    fills, title, tgl = found
+    done = {}
+    for k, v in fills.items():
+        if not clean_text(st.session_state.get(k)):
+            st.session_state[k] = v
+            done[k] = v
+    st.session_state["_prefilled"] = done
+    st.session_state["_prefill_info"] = {"nomor": cur, "title": title, "tgl": tgl, "n": len(done)}
+
+
+def prefill_banner(nomor):
+    info = st.session_state.get("_prefill_info")
+    if not info or info.get("nomor") != clean_text(nomor):
+        return
+    if info.get("error"):
+        st.warning("Data bulan sebelumnya belum bisa dimuat, silakan isi manual. "
+                   f"({info['error']})")
+    elif info.get("none"):
+        st.caption(f"Belum ada data pengukuran {info['nomor']} pada {PREFILL_MONTHS_BACK} bulan "
+                   "sebelumnya, silakan isi manual.")
+    else:
+        tgl = ""
+        if info.get("tgl"):
+            try:
+                tgl = f" (tanggal {datetime.strptime(info['tgl'][:10], '%Y-%m-%d').strftime('%d-%m-%Y')})"
+            except ValueError:
+                tgl = f" (tanggal {info['tgl']})"
+        st.info(f"📋 {info['n']} isian terisi otomatis dari data **{info['title']}**{tgl}. "
+                "Ubah hanya bagian yang hasil pengukuran hari ini berbeda; yang sama biarkan saja.")
+        if st.session_state.get("_prefilled") and st.button("🧹 Kosongkan isian otomatis",
+                                                            key="btn_clear_prefill"):
+            for k, v in st.session_state["_prefilled"].items():
+                if clean_text(st.session_state.get(k)) == clean_text(v):
+                    st.session_state[k] = ""
+            st.session_state["_prefilled"] = {}
+            st.session_state["_prefill_info"] = {"nomor": clean_text(nomor), "none": True}
 
 
 # --------------------------- GOOGLE DRIVE (OAuth) ---------------------------
@@ -865,11 +1017,14 @@ def form_body():
         nomor = nomor_field(jenis_sarana)
     with c2:
         p24_text = st.text_input("P24/P48 Terakhir (ketik manual)", key="f_p24",
-                                 placeholder="DD/MM/YYYY, contoh 15/03/2026")
+                                 placeholder="DD-MM-YYYY, contoh 15-03-2026")
     with c3:
-        tanggal = st.date_input("Tanggal pemeriksaan / perawatan", key="f_tanggal", format="DD/MM/YYYY")
+        tanggal = st.date_input("Tanggal pemeriksaan / perawatan", key="f_tanggal", format="DD-MM-YYYY")
     lokasi = st.text_input("Depo / lokasi pemeriksaan", key="f_lokasi",
                            placeholder="Contoh: Depo Gerbong Jakarta Gudang")
+
+    apply_prefill(nomor, tanggal)   # isi otomatis dari data bulan sebelumnya
+    prefill_banner(nomor)
 
     measures = {}  # nama kolom spreadsheet -> nilai
     no_bogie = {1: "", 2: ""}
