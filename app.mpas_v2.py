@@ -539,13 +539,38 @@ def nomor_field(jenis):
     return st.text_input("Nomor sarana *", key="f_nomor", placeholder="Contoh: GD 421005")
 
 
+@st.cache_resource
+def sheet_write_lock():
+    """Kunci agar dua petugas yang menyimpan bersamaan tidak menimpa baris yang sama."""
+    import threading
+    return threading.Lock()
+
+
+def write_row_at_next_free(ws, values):
+    """Tulis satu baris PERSIS mulai kolom A di baris kosong berikutnya.
+    (append_row bawaan menebak 'awal tabel' sehingga baris bisa melenceng ke kolom lain.)"""
+    with sheet_write_lock():
+        last_filled = len(ws.col_values(1))          # kolom A = ID, selalu terisi pada tiap data
+        next_row = max(last_filled, 1) + 1
+        # Lewati baris yang sudah ada isinya di kolom lain (mis. baris lama yang melenceng),
+        # supaya data yang sudah ada tidak tertimpa.
+        for _ in range(100):
+            if next_row > ws.row_count or not any(clean_text(c) for c in ws.row_values(next_row)):
+                break
+            next_row += 1
+        if next_row > ws.row_count:
+            ws.add_rows(max(500, next_row - ws.row_count))
+        ws.update(range_name=f"A{next_row}", values=[values], value_input_option="RAW")
+        return next_row
+
+
 def append_row_safe(sheet_name, year, record):
-    """Tambah satu baris. Bila koneksi cache kedaluwarsa, ulangi sekali dengan koneksi baru."""
+    """Tambah satu baris sesuai urutan kolom sheet. Bila koneksi cache kedaluwarsa, ulangi sekali."""
     low = {str(k).lower(): v for k, v in record.items()}
     for attempt in (1, 2):
         try:
             ws, headers = get_month_ws(sheet_name, year)
-            ws.append_row([low.get(h.lower(), "") for h in headers], value_input_option="RAW")
+            write_row_at_next_free(ws, [low.get(h.lower(), "") for h in headers])
             return
         except Exception:
             if attempt == 2:
