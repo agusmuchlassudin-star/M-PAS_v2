@@ -22,6 +22,7 @@ Pembaruan tampilan:
 - Pilih nomor sarana / ganti bulan tanggal -> P24/P48 terakhir, pengukuran & nomor bogie terisi otomatis dari data bulan sebelumnya (tinggal edit yang berubah).
 - Nomor sarana dipilih dari tab 'Master Sarana' (nomor tidak terdaftar tidak bisa diinput).
 - Setelah simpan BERHASIL, seluruh isian (termasuk foto) otomatis dikosongkan.
+- Akun yang sama boleh login di beberapa HP/tab sekaligus; draf & isian tiap perangkat terpisah.
 - Isian tidak hilang bila sinyal putus / gagal simpan: disimpan sebagai draf di server
   dan dipulihkan otomatis setelah login ulang.
 
@@ -304,22 +305,24 @@ def _login_secret():
     return sec.encode()
 
 
-def make_login_token(user):
+def make_login_token(user, dev):
+    """Token login: user | masa berlaku | ID perangkat. ID perangkat membuat setiap HP/tab
+    punya draf sendiri walau memakai akun yang sama."""
     exp = int(time.time()) + LOGIN_HOURS * 3600
-    payload = f"{user}|{exp}"
+    payload = f"{user}|{exp}|{dev}"
     sig = hmac.new(_login_secret(), payload.encode(), hashlib.sha256).hexdigest()[:32]
     return base64.urlsafe_b64encode(f"{payload}|{sig}".encode()).decode().rstrip("=")
 
 
 def read_login_token(token):
-    """Kembalikan username bila token sah & belum kedaluwarsa, selain itu None."""
+    """Kembalikan (username, id_perangkat) bila token sah & belum kedaluwarsa, selain itu None."""
     try:
         raw = base64.urlsafe_b64decode(str(token) + "=" * (-len(str(token)) % 4)).decode()
-        user, exp, sig = raw.rsplit("|", 2)
-        good = hmac.new(_login_secret(), f"{user}|{exp}".encode(), hashlib.sha256).hexdigest()[:32]
+        user, exp, dev, sig = raw.rsplit("|", 3)
+        good = hmac.new(_login_secret(), f"{user}|{exp}|{dev}".encode(), hashlib.sha256).hexdigest()[:32]
         if not hmac.compare_digest(sig, good) or int(exp) < time.time():
             return None
-        return user if user in load_users() else None
+        return (user, dev) if user in load_users() else None
     except Exception:
         return None
 
@@ -331,10 +334,10 @@ def drop_login_token():
 
 if not st.session_state.get("authenticated", False):
     # Login otomatis bila halaman termuat ulang (token login tersimpan di alamat halaman).
-    _auto_user = read_login_token(st.query_params.get("s", ""))
-    if _auto_user:
+    _auto = read_login_token(st.query_params.get("s", ""))
+    if _auto:
         st.session_state["authenticated"] = True
-        st.session_state["login_user"] = _auto_user
+        st.session_state["login_user"], st.session_state["device_id"] = _auto
         st.session_state["draft_checked"] = False
     elif st.query_params.get("s"):
         drop_login_token()  # token kedaluwarsa / tidak sah
@@ -351,8 +354,9 @@ if not st.session_state.get("authenticated", False):
         if saved is not None and hmac.compare_digest(lp, saved):
             st.session_state["authenticated"] = True
             st.session_state["login_user"] = lu.strip()
+            st.session_state["device_id"] = uuid4().hex[:12]
             st.session_state["draft_checked"] = False
-            st.query_params["s"] = make_login_token(lu.strip())
+            st.query_params["s"] = make_login_token(lu.strip(), st.session_state["device_id"])
             st.rerun()
         else:
             st.error("Username atau password tidak sesuai.")
@@ -373,7 +377,9 @@ def draft_store():
 
 
 def draft_key():
-    return st.session_state.get("login_user") or user_label
+    """Draf per akun + per perangkat, sehingga akun yang sama di 2 HP tidak saling mengganggu."""
+    user = st.session_state.get("login_user") or user_label
+    return f"{user}#{st.session_state.get('device_id', '')}"
 
 
 def form_values():
@@ -393,8 +399,11 @@ def form_has_data():
 
 def save_draft():
     if form_has_data():
-        draft_store()[draft_key()] = {"values": form_values(),
-                                      "waktu": waktu_wib().strftime("%d/%m/%Y %H:%M")}
+        store = draft_store()
+        store[draft_key()] = {"values": form_values(), "ts": time.time(),
+                              "waktu": waktu_wib().strftime("%d/%m/%Y %H:%M")}
+        for k in [k for k, v in store.items() if time.time() - v.get("ts", 0) > 48 * 3600]:
+            store.pop(k, None)     # buang draf perangkat yang sudah lama tidak dipakai
     else:
         draft_store().pop(draft_key(), None)
 
@@ -1052,12 +1061,11 @@ with st.sidebar:
     if st.session_state.get("confirm_logout"):
         st.warning("**Yakin anda mau keluar?**")
         if form_has_data():
-            st.caption("Isian yang belum disimpan akan disimpan sebagai draf "
-                       "dan muncul lagi saat Anda masuk kembali.")
+            st.caption("⚠️ Isian yang belum disimpan akan HILANG bila Anda keluar.")
         lc1, lc2 = st.columns(2)
         with lc1:
             if st.button("Ya, keluar", use_container_width=True, key="btn_logout_yes"):
-                save_draft()
+                draft_store().pop(draft_key(), None)
                 st.session_state["authenticated"] = False
                 st.session_state["confirm_logout"] = False
                 st.session_state["draft_checked"] = False
