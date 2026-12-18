@@ -13,6 +13,7 @@ Pembaruan tampilan:
 - GD P1/P3/P6/P12: urutan di layar = knuckle B1, no bogie B1, roda B1, lalu knuckle B2,
   no bogie B2, roda B2 (urutan kolom di spreadsheet TIDAK berubah).
 - Judul BOGIE 1 / BOGIE 2 berwarna merah + garis pemisah.
+- Batas ukuran roda: diameter 698–774, flens 0–8, bidang jalan 27–35 mm (di luar batas = peringatan & tidak tersimpan).
 - Notifikasi "DATA SUDAH TERSIMPAN" / "DATA GAGAL TERSIMPAN".
 - Konfirmasi "Yakin anda mau keluar?" (tombol Keluar & tombol kembali/tutup browser).
 - P24/P48 terakhir diisi manual (DD-MM-YYYY); tanggal perawatan juga tampil DD-MM-YYYY.
@@ -110,7 +111,10 @@ HEADERS = [
     "Nama Petugas", "NIPP", "Nama Petugas 2", "NIPP 2", "Nama Petugas 3", "NIPP 3",
 ]
 PROGRAMS = ["P1", "P3", "P6", "P12", "Perbaikan"]
-TYPES = ["GD", "GB", "B", "Lainnya"]
+TYPES = ["GD", "GB", "B", "BP", "Lainnya"]
+# Sarana BP hanya boleh 4 nomor ini (sumber utama: tab Master Sarana dengan Jenis = BP;
+# daftar ini dipakai bila tab Master Sarana belum dibuat).
+BP_DEFAULT_NUMBERS = ["00701", "00702", "00903", "00904"]
 IMG_TYPES = ["jpg", "jpeg", "png", "webp"]
 
 # Program GD yang memakai urutan tampilan per-bogie (knuckle -> no bogie -> roda).
@@ -141,6 +145,45 @@ def parse_tanggal_manual(text):
         except ValueError:
             pass
     return None, "Format tanggal P24/P48 terakhir salah. Gunakan DD-MM-YYYY, contoh 15-03-2026."
+
+
+# --------------------------- BATAS UKURAN RODA ---------------------------
+# (nama, minimum, maksimum) dalam mm. Di luar batas = ada peringatan & data TIDAK bisa disimpan.
+UKURAN_LIMIT = {
+    "Diameter": ("Diameter", 698.0, 774.0),
+    "Flens": ("Flens", 0.0, 8.0),
+    "Bidang Jalan": ("Bidang jalan", 27.0, 35.0),
+}
+_UKURAN_RE = re.compile(r"^(Diameter|Flens|Bidang Jalan) B(\d) R(\d)$")
+
+
+def cek_ukuran(jenis, nilai):
+    """Kembalikan teks peringatan bila nilai ukuran tidak valid / di luar batas, selain itu ''."""
+    nama, lo, hi = UKURAN_LIMIT[jenis]
+    t = clean_text(nilai)
+    if not t:
+        return ""                      # kosong = belum diisi (diperbolehkan)
+    t = re.sub(r"\s*mm$", "", t, flags=re.I).replace(",", ".")
+    try:
+        x = float(t)
+    except ValueError:
+        return f"{nama} \"{clean_text(nilai)}\" bukan angka (contoh: 12,5)."
+    if x < lo or x > hi:
+        return f"{nama} {clean_text(nilai)} mm di luar batas {lo:g}–{hi:g} mm."
+    return ""
+
+
+def validasi_ukuran(measures):
+    """Periksa semua ukuran roda. Kembalikan daftar peringatan lengkap dengan Bogie/Roda."""
+    out = []
+    for kolom, nilai in measures.items():
+        m = _UKURAN_RE.match(kolom)
+        if not m:
+            continue
+        msg = cek_ukuran(m.group(1), nilai)
+        if msg:
+            out.append(f"Bogie {m.group(2)} Roda {m.group(3)}: {msg}")
+    return out
 
 
 # --------------------------- HALAMAN & TEMA ---------------------------
@@ -190,6 +233,7 @@ label, .stMarkdown, p, h1, h2, h3, h4 { color:#edf4fb; }
               border-left:6px solid #ff4b4b; background:rgba(255,75,75,.12);
               padding:6px 12px; border-radius:6px; margin:10px 0 8px 0; }
 .wheel-label { color:#ffd2a8; font-weight:700; margin:8px 0 0 0; }
+.ukuran-warn { color:#ff8a8a !important; font-weight:700; font-size:14px; margin:2px 0 6px 0; }
 /* Teks notifikasi (sukses/gagal/info/peringatan) gelap di atas latar terang */
 [data-testid="stAlert"], [data-testid="stAlert"] *,
 [data-testid="stSidebar"] [data-testid="stAlert"] *,
@@ -514,6 +558,8 @@ def load_master_sarana():
 
 def master_options(master, jenis):
     """Daftar nomor sarana terdaftar untuk jenis yang dipilih."""
+    if jenis == "BP":     # BP ketat: hanya baris Master Sarana yang Jenis-nya tepat 'BP'
+        return sorted({n for n, j in master["items"] if j.casefold() == "bp"})
     return sorted({n for n, j in master["items"]
                    if jenis == "Lainnya" or not j or j.casefold() == jenis.casefold()})
 
@@ -541,7 +587,13 @@ def nomor_field(jenis):
         if st.button("🔄 Muat ulang daftar sarana", key="btn_reload_master"):
             _read_master_rows.clear()
         return ""
-    # Tab Master Sarana belum dibuat / masih kosong: sementara boleh diketik bebas.
+    # Tab Master Sarana belum dibuat / masih kosong.
+    if jenis == "BP":     # BP tetap dibatasi 4 nomor, tidak boleh diketik bebas
+        if st.session_state.get("f_nomor") not in BP_DEFAULT_NUMBERS:
+            st.session_state["f_nomor"] = None
+        val = st.selectbox("Nomor sarana * (pilih dari daftar)", BP_DEFAULT_NUMBERS, index=None,
+                           key="f_nomor", placeholder="Pilih nomor sarana BP")
+        return val or ""
     st.warning(f"Tab '{MASTER_SHEET_NAME}' belum ada/kosong, jadi nomor sarana belum diperiksa.")
     return st.text_input("Nomor sarana *", key="f_nomor", placeholder="Contoh: GD 421005")
 
@@ -1042,9 +1094,11 @@ def form_body():
     jenis_sarana = st.selectbox("Jenis sarana *", TYPES, key="jenis_sarana_dynamic")
     program = st.selectbox("Program pemeliharaan *", PROGRAMS, key="program_dynamic")
     is_repair = program == "Perbaikan"
+    # Formulir BP sama persis dengan formulir jenis B (di spreadsheet tetap tercatat "BP").
+    jenis_form = "B" if jenis_sarana == "BP" else jenis_sarana
     gd_order = jenis_sarana == "GD" and program in GD_ORDER_PROGRAMS
-    hide_extra = (jenis_sarana == "GD" and program in ["P1", "P3", "P6"]) or (jenis_sarana == "B" and program == "P1")
-    show_b_special = jenis_sarana == "B" and program in ["P3", "P6", "P12"]
+    hide_extra = (jenis_sarana == "GD" and program in ["P1", "P3", "P6"]) or (jenis_form == "B" and program == "P1")
+    show_b_special = jenis_form == "B" and program in ["P3", "P6", "P12"]
     show_back_to_back = show_b_special or (jenis_sarana == "GD" and program == "P12")
     hide_photo_maint = show_b_special or (jenis_sarana == "GD" and program == "P12")
     show_photo = is_repair or (not hide_extra and not hide_photo_maint)
@@ -1082,13 +1136,17 @@ def form_body():
             cd, cf, cj = st.columns(3)
             with cd:
                 measures[f"Diameter B{bn} R{rn}"] = st.text_input(
-                    "Diameter", key=f"f_d_{bn}_{rn}", placeholder="Diameter (mm)")
+                    "Diameter", key=f"f_d_{bn}_{rn}", placeholder="Diameter 698–774 mm")
             with cf:
                 measures[f"Flens B{bn} R{rn}"] = st.text_input(
-                    "Flens", key=f"f_f_{bn}_{rn}", placeholder="Flens (mm)")
+                    "Flens", key=f"f_f_{bn}_{rn}", placeholder="Flens 0–8 mm")
             with cj:
                 measures[f"Bidang Jalan B{bn} R{rn}"] = st.text_input(
-                    "Bidang jalan", key=f"f_j_{bn}_{rn}", placeholder="Bidang jalan (mm)")
+                    "Bidang jalan", key=f"f_j_{bn}_{rn}", placeholder="Bidang jalan 27–35 mm")
+            for jenis in ("Diameter", "Flens", "Bidang Jalan"):
+                msg = cek_ukuran(jenis, measures[f"{jenis} B{bn} R{rn}"])
+                if msg:
+                    st.markdown(f"<div class='ukuran-warn'>⚠️ Roda {rn}: {msg}</div>", unsafe_allow_html=True)
 
 
     if not is_repair:
@@ -1163,8 +1221,8 @@ def form_body():
                 emptyload = st.selectbox("Pemeriksaan Empty Load",
                                          ["Belum diperiksa", "Lengkap", "Tidak lengkap", "Tidak berlaku"],
                                          key="f_emptyload")
-            elif jenis_sarana == "B":
-                st.caption("Empty Load tidak berlaku untuk Sarana B.")
+            elif jenis_form == "B":
+                st.caption("Empty Load tidak berlaku untuk Sarana B/BP.")
             if not hide_extra:
                 boffer = st.text_input("Tinggi boffer", key="f_boffer")
     status = st.selectbox("Status sarana", ["SO", "TSO", "Belum ditentukan"], key="f_status")
@@ -1265,6 +1323,9 @@ def form_body():
             errors.append("Jenis sarana lainnya wajib diisi.")
         if p24_err:
             errors.append(p24_err)
+        if jenis_sarana == "BP" and _master["state"] != "ok" and clean_text(nomor) not in BP_DEFAULT_NUMBERS:
+            errors.append("Sarana BP hanya boleh nomor " + ", ".join(BP_DEFAULT_NUMBERS) + ".")
+        errors.extend(validasi_ukuran(measures))
         for label, _, _, up in photos:
             if is_repair and up is None:
                 errors.append(f"{label} wajib diunggah untuk Program Perbaikan.")
