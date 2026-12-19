@@ -23,6 +23,7 @@ Pembaruan tampilan:
 - Nomor sarana dipilih dari tab 'Master Sarana' (nomor tidak terdaftar tidak bisa diinput).
 - Setelah simpan BERHASIL, seluruh isian (termasuk foto) otomatis dikosongkan.
 - Akun yang sama boleh login di beberapa HP/tab sekaligus; draf & isian tiap perangkat terpisah.
+- Simpan idempoten: tekan SIMPAN 2x / setelah notifikasi tidak muncul = data tetap masuk 1x saja.
 - Isian tidak hilang bila sinyal putus / gagal simpan: disimpan sebagai draf di server
   dan dipulihkan otomatis setelah login ulang.
 
@@ -32,6 +33,7 @@ sehingga Dashboard/Riwayat/Laporan di v1 tetap membaca data dari v2.
 import base64
 import hashlib
 import hmac
+import json
 import re
 import time
 from datetime import date, datetime
@@ -124,7 +126,7 @@ GD_ORDER_PROGRAMS = ["P1", "P3", "P6", "P12"]
 # Semua isian form memakai key berawalan "f_" agar bisa disimpan sebagai draf & dikosongkan.
 # Key "f_up_" = unggahan foto (tidak bisa dipulihkan otomatis oleh browser).
 STICKY_KEYS = ["jenis_sarana_dynamic", "program_dynamic"]   # ikut draf, tidak dikosongkan
-SELECT_KEYS = {"f_status", "f_emptyload"}                   # pilihan bawaan, bukan "isian"
+SELECT_KEYS = {"f_status", "f_emptyload", "f_rid"}                   # pilihan bawaan, bukan "isian"
 
 
 def waktu_wib():
@@ -270,7 +272,7 @@ def bogie_header(bn):
 # kosong. Uploader foto dikosongkan dengan mengganti versi key-nya (up_ver).
 if st.session_state.pop("_reset_form", False):
     st.session_state["up_ver"] = st.session_state.get("up_ver", 0) + 1
-    for _k in ("_prefill_for", "_prefill_month", "_prefilled", "_prefill_info"):
+    for _k in ("_prefill_for", "_prefill_month", "_prefilled", "_prefill_info", "_dup_changed"):
         st.session_state.pop(_k, None)
     for _k in [k for k in list(st.session_state.keys()) if str(k).startswith("f_")]:
         if str(_k).startswith("f_up_"):
@@ -614,12 +616,15 @@ def sheet_write_lock():
     return threading.Lock()
 
 
-def write_row_at_next_free(ws, values):
+def write_row_at_next_free(ws, values, record_id=None):
     """Tulis satu baris PERSIS mulai kolom A di baris kosong berikutnya.
-    (append_row bawaan menebak 'awal tabel' sehingga baris bisa melenceng ke kolom lain.)"""
+    Bila record_id sudah ada di kolom A, TIDAK menulis lagi (cegah data ganda).
+    Return (nomor_baris, sudah_ada_sebelumnya)."""
     with sheet_write_lock():
-        last_filled = len(ws.col_values(1))          # kolom A = ID, selalu terisi pada tiap data
-        next_row = max(last_filled, 1) + 1
+        col = ws.col_values(1)                       # kolom A = ID, selalu terisi pada tiap data
+        if record_id and record_id in col:
+            return col.index(record_id) + 1, True
+        next_row = max(len(col), 1) + 1
         # Lewati baris yang sudah ada isinya di kolom lain (mis. baris lama yang melenceng),
         # supaya data yang sudah ada tidak tertimpa.
         for _ in range(100):
@@ -629,22 +634,55 @@ def write_row_at_next_free(ws, values):
         if next_row > ws.row_count:
             ws.add_rows(max(500, next_row - ws.row_count))
         ws.update(range_name=f"A{next_row}", values=[values], value_input_option="RAW")
-        return next_row
+        return next_row, False
 
 
 def append_row_safe(sheet_name, year, record):
-    """Tambah satu baris sesuai urutan kolom sheet. Bila koneksi cache kedaluwarsa, ulangi sekali."""
+    """Tambah satu baris sesuai urutan kolom sheet. Return True bila ID itu sudah tercatat
+    sebelumnya (tidak ditulis ulang). Bila koneksi cache kedaluwarsa, ulangi sekali."""
     low = {str(k).lower(): v for k, v in record.items()}
     for attempt in (1, 2):
         try:
             ws, headers = get_month_ws(sheet_name, year)
-            write_row_at_next_free(ws, [low.get(h.lower(), "") for h in headers])
-            return
+            _, existed = write_row_at_next_free(ws, [low.get(h.lower(), "") for h in headers],
+                                                record_id=record.get("ID"))
+            return existed
         except Exception:
             if attempt == 2:
                 raise
             get_month_ws.clear()
             get_spreadsheet.clear()
+
+
+@st.cache_resource
+def saved_forms():
+    """Daftar formulir yang SUDAH tersimpan (ID -> tab, sidik isi, waktu). Memori server."""
+    return {}
+
+
+def remember_saved(rid, sheet_name, fp):
+    reg = saved_forms()
+    reg[rid] = {"sheet": sheet_name, "fp": fp, "ts": time.time()}
+    for k in [k for k, v in reg.items() if time.time() - v["ts"] > 48 * 3600]:
+        reg.pop(k, None)
+
+
+def already_saved(rid, sheet_name, year):
+    """Cek apakah formulir dengan ID ini sudah tersimpan (memori server, lalu kolom A sheet)."""
+    reg = saved_forms().get(rid)
+    if reg:
+        return reg
+    ws, _ = get_month_ws(sheet_name, year)
+    if rid in ws.col_values(1):
+        return {"sheet": sheet_name, "fp": None, "ts": time.time()}
+    return None
+
+
+def form_fingerprint(record, photos):
+    """Sidik isi formulir (tanpa ID & waktu) untuk membedakan 'tekan simpan ulang' dari 'isi berubah'."""
+    base = {k: v for k, v in record.items() if k not in ("ID", "Waktu Input")}
+    base["_foto"] = [(up.name, up.size) for _, _, _, up in photos if up is not None]
+    return hashlib.sha1(json.dumps(base, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def log_activity(record_id, nomor, note):
@@ -1084,8 +1122,20 @@ with st.sidebar:
 # --------------------------- FORM INPUT ---------------------------
 hero("Pemeriksaan · Pemeliharaan · Perbaikan | GD · GB · B · Lainnya")
 
+def scroll_top():
+    code = ("<script>(function(){try{var d=window.parent.document;"
+            "var m=d.querySelector('[data-testid=\"stMain\"]')||d.querySelector('section.main');"
+            "if(m){m.scrollTo({top:0});}window.parent.scrollTo(0,0);}catch(e){}})();</script>")
+    if hasattr(st, "iframe"):
+        st.iframe(code, height=1)
+    else:
+        components.html(code, height=0)
+
+
+top_msg = st.empty()     # banner hasil simpan di bagian ATAS halaman
 if st.session_state.pop("flash_toast", False):
     st.toast("✅ Data sudah tersimpan")
+    scroll_top()             # layar kembali ke atas supaya notifikasi pasti terlihat
 if st.session_state.get("draft_notice"):
     st.info(st.session_state.pop("draft_notice"))
 
@@ -1098,6 +1148,10 @@ _fragment = getattr(st, "fragment", None) or getattr(st, "experimental_fragment"
 @_fragment
 def form_body():
     UV = st.session_state.get("up_ver", 0)  # versi key uploader foto
+    # ID formulir dibuat sejak formulir dibuka & ikut tersimpan di draf, sehingga menekan SIMPAN
+    # ulang (atau setelah halaman dimuat ulang) tetap mengacu ke data yang sama = tidak dobel.
+    if not clean_text(st.session_state.get("f_rid")):
+        st.session_state["f_rid"] = "PRW-" + waktu_wib().strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:6].upper()
     st.markdown("### 1. Identitas sarana")
     jenis_sarana = st.selectbox("Jenis sarana *", TYPES, key="jenis_sarana_dynamic")
     program = st.selectbox("Program pemeliharaan *", PROGRAMS, key="program_dynamic")
@@ -1302,8 +1356,10 @@ def form_body():
     if _msg:
         if form_has_data():
             st.session_state.pop("flash_msg", None)
+            top_msg.empty()
         else:
             result_area.success(_msg)
+            top_msg.success(_msg)
 
 
     def show_failed(lines):
@@ -1344,7 +1400,7 @@ def form_body():
             show_failed(errors)
         else:
             now = waktu_wib()
-            record_id = "PRW-" + now.strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:6].upper()
+            record_id = st.session_state["f_rid"]
             jenis_final = clean_text(jenis_lain) if jenis_sarana == "Lainnya" else jenis_sarana
             sheet_name = f"{BULAN_ID[tanggal.month - 1]} {tanggal.year}"
 
@@ -1374,26 +1430,42 @@ def form_body():
                 record[f"Nama Petugas{suffix}"] = clean_text(nm)
                 record[f"NIPP{suffix}"] = clean_text(nip)
 
+            fp = form_fingerprint(record, photos)
             try:
-                with st.spinner("Menyimpan data..."):
-                    to_upload = [(col, tag, up) for _, col, tag, up in photos if up is not None]
-                    if to_upload:
-                        drive = get_drive_service()
-                        if drive is None:
-                            raise RuntimeError("Google Drive belum terhubung. Hubungkan lewat menu samping, "
-                                               "lalu tekan SIMPAN lagi.")
-                        check_folder_once(drive)
-                        for col, tag, up in to_upload:
-                            safe = re.sub(r"[^A-Za-z0-9._ -]", "_", up.name or "foto.jpg")
-                            record[col] = upload_photo(drive, up, f"{record_id}_{tag}_{safe}")
-                    append_row_safe(sheet_name, tanggal.year, record)
-                    log_activity(record_id, record["Nomor Sarana"], f"Program {program} / {status}")
-                # Berhasil: hapus draf & kosongkan form pada run berikutnya.
-                draft_store().pop(draft_key(), None)
-                st.session_state["_reset_form"] = True
-                st.session_state["flash_msg"] = f"✅ DATA SUDAH TERSIMPAN — Nomor referensi: {record_id}"
-                st.session_state["flash_toast"] = True
-                st.rerun()
+                existed = False
+                prev = already_saved(record_id, sheet_name, tanggal.year)
+                if prev and prev.get("fp") and prev["fp"] != fp:
+                    # ID sama sudah tersimpan, tetapi isinya sekarang berbeda
+                    st.session_state["_dup_changed"] = record_id
+                    show_failed([f"Formulir ini SUDAH tersimpan sebelumnya (nomor referensi {record_id}) "
+                                 "dan tidak disimpan dua kali.",
+                                 "Isian Anda sekarang berbeda dari yang sudah tersimpan, sedangkan v2 tidak bisa "
+                                 "memperbarui data lama. Koreksi data lama lewat v1.",
+                                 "Bila ini data BARU, tekan tombol \"🆕 Ini data baru\" di bawah."])
+                else:
+                    if not prev:
+                        with st.spinner("Menyimpan data..."):
+                            to_upload = [(col, tag, up) for _, col, tag, up in photos if up is not None]
+                            if to_upload:
+                                drive = get_drive_service()
+                                if drive is None:
+                                    raise RuntimeError("Google Drive belum terhubung. Hubungkan lewat menu samping, "
+                                                       "lalu tekan SIMPAN lagi.")
+                                check_folder_once(drive)
+                                for col, tag, up in to_upload:
+                                    safe = re.sub(r"[^A-Za-z0-9._ -]", "_", up.name or "foto.jpg")
+                                    record[col] = upload_photo(drive, up, f"{record_id}_{tag}_{safe}")
+                            existed = append_row_safe(sheet_name, tanggal.year, record)
+                            if not existed:
+                                log_activity(record_id, record["Nomor Sarana"], f"Program {program} / {status}")
+                        remember_saved(record_id, sheet_name, fp)
+                    # Berhasil (juga bila ternyata data ini sudah tercatat dari penekanan SIMPAN sebelumnya).
+                    note = " — sudah tercatat sebelumnya, TIDAK disimpan dua kali" if (prev or existed) else ""
+                    draft_store().pop(draft_key(), None)
+                    st.session_state["_reset_form"] = True
+                    st.session_state["flash_msg"] = f"✅ DATA SUDAH TERSIMPAN — Nomor referensi: {record_id}{note}"
+                    st.session_state["flash_toast"] = True
+                    st.rerun()
             except Exception as exc:
                 msg = str(exc)
                 lines = [f"Penyebab: {msg}"]
@@ -1405,6 +1477,11 @@ def form_body():
                     lines.append("Sebagian foto sudah terunggah tetapi baris data belum tersimpan. "
                                  "Periksa folder Drive agar tidak ada foto ganda.")
                 show_failed(lines)
+
+    if st.session_state.get("_dup_changed"):
+        if st.button("🆕 Ini data baru — kosongkan formulir", key="btn_new_form"):
+            st.session_state["_reset_form"] = True
+            st.rerun()
 
     # Simpan draf isian (untuk dipulihkan bila sinyal putus / halaman termuat ulang).
     save_draft()
