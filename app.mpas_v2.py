@@ -14,6 +14,7 @@ Pembaruan tampilan:
   no bogie B2, roda B2 (urutan kolom di spreadsheet TIDAK berubah).
 - Judul BOGIE 1 / BOGIE 2 berwarna merah + garis pemisah.
 - Batas ukuran roda: diameter 698–774, flens 0–8, bidang jalan 27–35 mm (di luar batas = peringatan & tidak tersimpan).
+- Kolom pengukuran memunculkan keyboard angka di HP.
 - Notifikasi "DATA SUDAH TERSIMPAN" / "DATA GAGAL TERSIMPAN".
 - Konfirmasi "Yakin anda mau keluar?" (tombol Keluar & tombol kembali/tutup browser).
 - P24/P48 terakhir diisi manual (DD-MM-YYYY); tanggal perawatan juga tampil DD-MM-YYYY.
@@ -1132,6 +1133,27 @@ def scroll_top():
         components.html(code, height=0)
 
 
+def numeric_keyboard():
+    """Kolom pengukuran memunculkan keyboard ANGKA di HP (inputmode=decimal).
+    Dipasang sekali per halaman; pengamat DOM menerapkannya juga ke kolom yang baru muncul."""
+    code = """<script>(function(){try{
+var w=window.parent,d=w.document; if(w.__mpasNum){return;} w.__mpasNum=true;
+var pats=[/^(Diameter|Flens|Bidang jalan)$/i,/hasil ukur$/i,/^Tebal Center Plate$/i,
+  /^Keausan knuckle/i,/^Tinggi boffer$/i,/^(Brake|Release|Langkah torak|AC|CD|Tekanan BC)$/i];
+function apply(){d.querySelectorAll('div[data-testid="stTextInput"] input').forEach(function(i){
+  var l=(i.getAttribute('aria-label')||'').trim();
+  if(pats.some(function(p){return p.test(l);}) && i.getAttribute('inputmode')!=='decimal'){
+    i.setAttribute('inputmode','decimal'); i.setAttribute('autocomplete','off');}});}
+var t=null; function sched(){if(t){return;} t=w.setTimeout(function(){t=null;apply();},120);}
+apply(); new w.MutationObserver(sched).observe(d.body,{childList:true,subtree:true});
+}catch(e){}})();</script>"""
+    if hasattr(st, "iframe"):
+        st.iframe(code, height=1)
+    else:
+        components.html(code, height=0)
+
+
+numeric_keyboard()
 top_msg = st.empty()     # banner hasil simpan di bagian ATAS halaman
 if st.session_state.pop("flash_toast", False):
     st.toast("✅ Data sudah tersimpan")
